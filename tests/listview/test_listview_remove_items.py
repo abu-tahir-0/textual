@@ -111,6 +111,66 @@ async def test_listview_remove_items_updates_index_and_highlighting(
         assert app.highlighted == expected_highlighted
 
 
+class NestedListViewApp(App[None]):
+    def compose(self) -> ComposeResult:
+        yield ListView(
+            ListItem(ListView(ListItem(Label("inner"), id="inner-item")), id="first"),
+            ListItem(Label("second"), id="second"),
+            id="outer",
+        )
+
+
+class NestedLastListViewApp(App[None]):
+    def compose(self) -> ComposeResult:
+        yield ListView(
+            ListItem(Label("first"), id="first"),
+            ListItem(ListView(ListItem(Label("inner"), id="inner-item")), id="second"),
+            id="outer",
+        )
+
+
+async def test_listview_pop_only_removes_direct_child() -> None:
+    """Regression test for https://github.com/Textualize/textual/issues/6804"""
+    app = NestedListViewApp()
+    async with app.run_test() as pilot:
+        outer = app.query_one("#outer", ListView)
+        assert len(outer) == 2
+
+        await outer.pop(1)
+        await pilot.pause()
+
+        assert [child.id for child in outer.children] == ["first"]
+        assert [item.id for item in outer.query(ListItem)] == ["first", "inner-item"]
+
+
+async def test_listview_pop_default_only_removes_direct_child() -> None:
+    """Regression test for https://github.com/Textualize/textual/issues/6804"""
+    app = NestedLastListViewApp()
+    async with app.run_test() as pilot:
+        outer = app.query_one("#outer", ListView)
+
+        await outer.pop()
+        await pilot.pause()
+
+        # The last direct child (the one holding the nested list) is removed,
+        # so the nested item goes with it, and "first" remains untouched.
+        assert [child.id for child in outer.children] == ["first"]
+        assert [item.id for item in outer.query(ListItem)] == ["first"]
+
+
+async def test_listview_remove_items_only_removes_direct_children() -> None:
+    """Regression test for https://github.com/Textualize/textual/issues/6804"""
+    app = NestedListViewApp()
+    async with app.run_test() as pilot:
+        outer = app.query_one("#outer", ListView)
+
+        await outer.remove_items([1])
+        await pilot.pause()
+
+        assert [child.id for child in outer.children] == ["first"]
+        assert [item.id for item in outer.query(ListItem)] == ["first", "inner-item"]
+
+
 if __name__ == "__main__":
     app = ListViewApp()
     app.run()

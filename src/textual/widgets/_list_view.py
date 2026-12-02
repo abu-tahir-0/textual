@@ -298,7 +298,10 @@ class ListView(VerticalScroll, can_focus=True, can_focus_children=False):
             raise IndexError("pop from empty list")
 
         index = index if index is not None else -1
-        item_to_remove = self.query("ListItem")[index]
+        # Index the direct children rather than querying for ListItem, which
+        # would also match items belonging to nested ListViews (see #6804).
+        item_to_remove = self._nodes[index]
+        assert isinstance(item_to_remove, ListItem)
         normalized_index = index if index >= 0 else index + len(self)
 
         async def do_pop() -> None:
@@ -327,7 +330,9 @@ class ListView(VerticalScroll, can_focus=True, can_focus_children=False):
         Returns:
             An awaitable object that waits for the direct children to be removed.
         """
-        items = self.query("ListItem")
+        # Index the direct children rather than querying for ListItem, which
+        # would also match items belonging to nested ListViews (see #6804).
+        items = self._nodes
         items_to_remove = [items[index] for index in indices]
         normalized_indices = set(
             index if index >= 0 else index + len(self) for index in indices
