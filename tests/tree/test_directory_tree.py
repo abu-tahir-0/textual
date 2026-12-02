@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from rich.text import Text
@@ -201,3 +202,65 @@ async def test_directory_tree_reloading_preserves_state(tmp_path: Path) -> None:
         directory_tree.clear_node(directory_tree.root)
         await pilot.pause()
         assert not directory_tree.root.children
+
+
+async def test_directory_tree_expand_after_loader_cancelled(tmp_path: Path) -> None:
+    """Expanding a folder after the loader worker is cancelled must not hang.
+
+    Regression test for https://github.com/Textualize/textual/issues/6799.
+
+    `_add_to_load_queue` used to return `AwaitComplete(self._load_queue.join())`.
+    `Queue.join()` only returns once the `_loader` worker has called `task_done()`
+    for every queued item. If the worker had already been cancelled (as happens
+    while the app shuts down), the join would never complete, the expand handler
+    would never return, and the app would be unable to exit.
+    """
+
+    SUBDIR = "sub"
+    FILE_NAME = "file.txt"
+    subdir = tmp_path / SUBDIR
+    subdir.mkdir()
+    (subdir / FILE_NAME).touch()
+
+    app = DirectoryTreeApp(tmp_path)
+    async with app.run_test() as pilot:
+        tree = app.query_one(DirectoryTree)
+        await pilot.pause()
+        sub = next(node for node in tree.root.children if node.label.plain == SUBDIR)
+
+        # Simulate shutdown cancelling the loader worker.
+        app.workers.cancel_group(tree, "_loader")
+
+        # Expanding the folder must not block the message loop.
+        sub.expand()
+        await asyncio.wait_for(pilot.pause(), timeout=5)
+
+
+async def test_directory_tree_add_to_load_queue_returns_when_loader_cancelled(
+    tmp_path: Path,
+) -> None:
+    """Awaiting `_add_to_load_queue` after the loader is cancelled must complete.
+
+    Regression test for https://github.com/Textualize/textual/issues/6799.
+    """
+
+    SUBDIR = "sub"
+    subdir = tmp_path / SUBDIR
+    subdir.mkdir()
+    (subdir / "file.txt").touch()
+
+    app = DirectoryTreeApp(tmp_path)
+    async with app.run_test() as pilot:
+        tree = app.query_one(DirectoryTree)
+        await pilot.pause()
+        sub = next(node for node in tree.root.children if node.label.plain == SUBDIR)
+
+        # Cancel the loader and let it finish exiting.
+        app.workers.cancel_group(tree, "_loader")
+        await pilot.pause()
+
+        # Awaiting the load must not hang even though no loader will drain it.
+        await asyncio.wait_for(
+            asyncio.ensure_future(tree._add_to_load_queue(sub)), timeout=5
+        )
+

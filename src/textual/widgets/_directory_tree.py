@@ -174,6 +174,8 @@ class DirectoryTree(Tree[DirEntry]):
             disabled: Whether the directory tree is disabled or not.
         """
         self._load_queue: Queue[TreeNode[DirEntry]] = Queue()
+        self._loader_worker: Worker | None = None
+        """The current `_loader` worker, if one is running."""
         super().__init__(
             str(path),
             data=DirEntry(self.PATH(path)),
@@ -201,7 +203,48 @@ class DirectoryTree(Tree[DirEntry]):
             node.data.loaded = True
             self._load_queue.put_nowait(node)
 
-        return AwaitComplete(self._load_queue.join())
+        return AwaitComplete(self._wait_for_load(self._load_queue))
+
+    async def _wait_for_load(self, load_queue: Queue[TreeNode[DirEntry]]) -> None:
+        """Wait for `load_queue` to be fully processed.
+
+        Waiting on `Queue.join()` alone can block forever: `join()` returns only
+        once `task_done()` has been called for every queued item, and that is done
+        by the `_loader` worker. If the worker has been cancelled (as happens while
+        the app shuts down) or this queue has been orphaned by
+        [`reload`][textual.widgets.DirectoryTree.reload], nothing will drain the
+        queue and `join()` would never finish, leaving the calling message handler
+        (and thus the app) stuck.
+
+        Args:
+            load_queue: The queue to wait on.
+        """
+        join_task = asyncio.ensure_future(load_queue.join())
+        try:
+            while not join_task.done():
+                # Wait for the queue to drain, the loader to end, or a short
+                # timeout so we can re-check the widget/worker state.
+                wait_for: set[asyncio.Future] = {join_task}
+                loader = self._loader_worker
+                if loader is not None and loader._task is not None:
+                    wait_for.add(loader._task)
+                await asyncio.wait(wait_for, timeout=0.1)
+                if join_task.done():
+                    break
+                # The queue was orphaned by `reload`; nothing will drain it.
+                if self._load_queue is not load_queue:
+                    break
+                # The widget is closing; don't hold up shutdown.
+                if self._closing or self._closed:
+                    break
+                # There is no loader left to process this queue (it was cancelled
+                # or finished), so the queued node will never be loaded.
+                loader = self._loader_worker
+                if loader is None or loader.is_cancelled or loader.is_finished:
+                    break
+        finally:
+            if not join_task.done():
+                join_task.cancel()
 
     def reload(self) -> AwaitComplete:
         """Reload the `DirectoryTree` contents.
@@ -214,7 +257,7 @@ class DirectoryTree(Tree[DirEntry]):
         # ... reset the root node ...
         processed = self.reload_node(self.root)
         # ...and replace the old load with a new one.
-        self._loader()
+        self._loader_worker = self._loader()
         return processed
 
     def clear_node(self, node: TreeNode[DirEntry]) -> Self:
@@ -530,34 +573,45 @@ class DirectoryTree(Tree[DirEntry]):
     async def _loader(self) -> None:
         """Background loading queue processor."""
         worker = get_current_worker()
+        self._loader_worker = worker
         load_queue = self._load_queue
-        while not worker.is_cancelled:
-            # Get the next node that needs loading off the queue. Note that
-            # this blocks if the queue is empty.
-            node = await load_queue.get()
-            content: list[Path] = []
-            async with self.lock:
-                cursor_node = self.cursor_node
-                try:
-                    # Spin up a short-lived thread that will load the content of
-                    # the directory associated with that node.
-                    content = await self._load_directory(node).wait()
-                except WorkerCancelled:
-                    # The worker was cancelled, that would suggest we're all
-                    # done here and we should get out of the loader in general.
-                    break
-                except WorkerFailed:
-                    # This particular worker failed to start. We don't know the
-                    # reason so let's no-op that (for now anyway).
-                    pass
-                else:
-                    # We're still here and we have directory content, get it into
-                    # the tree.
-                    if content:
-                        self._populate_node(node, content)
-                        if cursor_node is not None:
-                            self.move_cursor(cursor_node, animate=False)
-                finally:
+        try:
+            while not worker.is_cancelled:
+                # Get the next node that needs loading off the queue. Note that
+                # this blocks if the queue is empty.
+                node = await load_queue.get()
+                content: list[Path] = []
+                async with self.lock:
+                    cursor_node = self.cursor_node
+                    try:
+                        # Spin up a short-lived thread that will load the content of
+                        # the directory associated with that node.
+                        content = await self._load_directory(node).wait()
+                    except WorkerCancelled:
+                        # The worker was cancelled, that would suggest we're all
+                        # done here and we should get out of the loader in general.
+                        break
+                    except WorkerFailed:
+                        # This particular worker failed to start. We don't know the
+                        # reason so let's no-op that (for now anyway).
+                        pass
+                    else:
+                        # We're still here and we have directory content, get it into
+                        # the tree.
+                        if content:
+                            self._populate_node(node, content)
+                            if cursor_node is not None:
+                                self.move_cursor(cursor_node, animate=False)
+                    finally:
+                        load_queue.task_done()
+        finally:
+            if self._loader_worker is worker:
+                self._loader_worker = None
+            # Mark any nodes still on this queue as done so that anyone awaiting
+            # `join()` on it (in `_wait_for_load`) isn't left blocked forever.
+            if load_queue is self._load_queue:
+                while not load_queue.empty():
+                    load_queue.get_nowait()
                     load_queue.task_done()
 
     async def _on_tree_node_expanded(self, event: Tree.NodeExpanded[DirEntry]) -> None:
